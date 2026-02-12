@@ -5,11 +5,39 @@ import argparse
 import json
 import re
 import shutil
+from datetime import datetime
 import sys
 import time
 import urllib.request
 import urllib.error
 from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_CONFIG = {
+    "ollama_host": "http://localhost:11434",
+    "model": "qwen2.5:14b",
+    "batch_size": 5,
+}
+
+
+def load_config() -> dict:
+    """Load config from config.json next to this script.
+
+    Returns DEFAULT_CONFIG values for any missing keys.
+    Silently falls back to defaults if the file doesn't exist or is invalid.
+    """
+    config = dict(DEFAULT_CONFIG)
+    config_path = SCRIPT_DIR / "config.json"
+    if config_path.is_file():
+        try:
+            with open(config_path, encoding="utf-8") as f:
+                user = json.load(f)
+            for key in DEFAULT_CONFIG:
+                if key in user:
+                    config[key] = user[key]
+        except (json.JSONDecodeError, OSError):
+            pass
+    return config
 
 
 # ---------------------------------------------------------------------------
@@ -28,6 +56,13 @@ DIALOGUE_RE = re.compile(
     re.MULTILINE,
 )
 
+# Force-mode: match entries that already have translations
+DIALOGUE_FILLED_RE = re.compile(
+    r'^(?P<comment_indent> +)# (?P<speaker>\S+ )?"(?P<original>.*)"$\n'
+    r'^(?P<line_indent> +)(?:\S+ )?"(?P<translation>.+)"$',
+    re.MULTILINE,
+)
+
 # String format:
 #     old "english text"
 #     new ""
@@ -37,29 +72,64 @@ STRING_RE = re.compile(
     re.MULTILINE,
 )
 
+# Force-mode: match string entries that already have translations
+STRING_FILLED_RE = re.compile(
+    r'^(?P<old_indent> +)old "(?P<original>.*)"$\n'
+    r'^(?P<new_indent> +)new "(?P<translation>.+)"$',
+    re.MULTILINE,
+)
 
-def find_entries(content: str) -> list[dict]:
-    """Find all untranslated entries in a .rpy file.
+
+def find_entries(content: str, force: bool = False) -> list[dict]:
+    """Find untranslated (and optionally already-translated) entries in a .rpy file.
+
+    When force=True, also includes entries that already have translations.
 
     Returns a list of dicts with keys:
       - original: the English text
+      - old_translation: existing translation ("" if untranslated)
       - match: the re.Match object (for replacement)
       - kind: 'dialogue' or 'string'
     """
     entries = []
+    seen_positions: set[int] = set()
 
     for m in DIALOGUE_RE.finditer(content):
         original = m.group("original")
-        # Skip entries where the original is empty
         if not original.strip():
             continue
-        entries.append({"original": original, "match": m, "kind": "dialogue"})
+        seen_positions.add(m.start())
+        entries.append({"original": original, "old_translation": "",
+                        "match": m, "kind": "dialogue"})
 
     for m in STRING_RE.finditer(content):
         original = m.group("original")
         if not original.strip():
             continue
-        entries.append({"original": original, "match": m, "kind": "string"})
+        seen_positions.add(m.start())
+        entries.append({"original": original, "old_translation": "",
+                        "match": m, "kind": "string"})
+
+    if force:
+        for m in DIALOGUE_FILLED_RE.finditer(content):
+            if m.start() in seen_positions:
+                continue
+            original = m.group("original")
+            if not original.strip():
+                continue
+            entries.append({"original": original,
+                            "old_translation": m.group("translation"),
+                            "match": m, "kind": "dialogue"})
+
+        for m in STRING_FILLED_RE.finditer(content):
+            if m.start() in seen_positions:
+                continue
+            original = m.group("original")
+            if not original.strip():
+                continue
+            entries.append({"original": original,
+                            "old_translation": m.group("translation"),
+                            "match": m, "kind": "string"})
 
     # Sort by position in file
     entries.sort(key=lambda e: e["match"].start())
@@ -76,6 +146,23 @@ TAG_RE = re.compile(r'\{[^}]+\}|\[[^\]]+\]')
 def extract_tags(text: str) -> list[str]:
     """Extract all Ren'Py tags ([...] and {...}) from text."""
     return TAG_RE.findall(text)
+
+
+def mask_tags(text: str) -> tuple[str, list[str]]:
+    """Replace Ren'Py tags with numbered placeholders."""
+    tags: list[str] = []
+    def replacer(m: re.Match) -> str:
+        tags.append(m.group(0))
+        return f"<{len(tags)}>"
+    masked = TAG_RE.sub(replacer, text)
+    return masked, tags
+
+
+def unmask_tags(text: str, tags: list[str]) -> str:
+    """Restore numbered placeholders back to original tags."""
+    for i, tag in enumerate(tags, 1):
+        text = text.replace(f"<{i}>", tag, 1)
+    return text
 
 
 def validate_tags(original: str, translated: str) -> tuple[bool, str]:
@@ -130,6 +217,14 @@ def strip_outer_quotes(text: str) -> str:
     return text
 
 
+def clean_translation(text: str) -> str:
+    """Clean up raw LLM output into a usable translation."""
+    text = strip_outer_quotes(text)
+    # LLM often adds line breaks; Ren'Py entries are single lines
+    text = text.replace('\n', ' ').strip()
+    return text
+
+
 # ---------------------------------------------------------------------------
 # Ollama API
 # ---------------------------------------------------------------------------
@@ -151,34 +246,23 @@ You are a professional English to Traditional Chinese (繁體中文) translator 
 
 Rules:
 1. Translate the English text into natural, fluent Traditional Chinese.
-2. Preserve ALL Ren'Py markup tags exactly as-is. These include:
-   - Variable references like [mc], [arelat], [config.version!t], [renpy.version_only]
-   - Formatting tags like {i}, {/i}, {b}, {/b}, {size=-3}, {/size}
-   - Link tags like {a=...}, {/a}
-   - Image tags like {image=...}
-   - Color tags like {color=#fff}, {/color}
-3. Do NOT translate or modify anything inside [...] or {...} brackets.
-4. Keep \\n as \\n (literal newline markers).
-5. Output ONLY the translated text, nothing else. No quotes, no explanations."""
+2. Keep any <N> placeholders (e.g. <1>, <2>) exactly where they are. Do NOT translate, remove, or reorder them.
+3. Keep \\n as \\n (literal newline markers).
+4. Output ONLY the translated text, nothing else. No quotes, no explanations."""
 
 BATCH_SYSTEM_PROMPT = """\
 You are a professional English to Traditional Chinese (繁體中文) translator for a visual novel game.
 
 Rules:
 1. Translate each English line into natural, fluent Traditional Chinese.
-2. Preserve ALL Ren'Py markup tags exactly as-is. These include:
-   - Variable references like [mc], [arelat], [config.version!t], [renpy.version_only]
-   - Formatting tags like {i}, {/i}, {b}, {/b}, {size=-3}, {/size}
-   - Link tags like {a=...}, {/a}
-   - Image tags like {image=...}
-   - Color tags like {color=#fff}, {/color}
-3. Do NOT translate or modify anything inside [...] or {...} brackets.
-4. Keep \\n as \\n (literal newline markers).
-5. You will receive lines numbered like 1|text. Output translations in the same numbered format.
-6. Output ONLY the numbered translations. No extra commentary."""
+2. Keep any <N> placeholders (e.g. <1>, <2>) exactly where they are. Do NOT translate, remove, or reorder them.
+3. Keep \\n as \\n (literal newline markers).
+4. You will receive lines numbered like 1|text. Output translations in the same numbered format.
+5. Output ONLY the numbered translations. No extra commentary."""
 
 
-def call_ollama(prompt: str, model: str, system: str = SYSTEM_PROMPT) -> str:
+def call_ollama(prompt: str, model: str, system: str = SYSTEM_PROMPT,
+                 base_url: str = "http://localhost:11434") -> str:
     """Call Ollama generate API and return the response text."""
     payload = {
         "model": model,
@@ -192,7 +276,7 @@ def call_ollama(prompt: str, model: str, system: str = SYSTEM_PROMPT) -> str:
     }
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
-        "http://localhost:11434/api/generate",
+        f"{base_url}/api/generate",
         data=data,
         headers={"Content-Type": "application/json"},
     )
@@ -206,25 +290,35 @@ def call_ollama(prompt: str, model: str, system: str = SYSTEM_PROMPT) -> str:
         raise OllamaError(f"Invalid response from Ollama: {e}") from e
 
 
-def translate_batch(entries: list[dict], model: str) -> list[str]:
+def translate_batch(entries: list[dict], model: str,
+                    base_url: str = "http://localhost:11434") -> list[str]:
     """Translate a batch of entries using numbered format.
 
+    Tags are masked before sending to the LLM and restored afterwards.
     Returns a list of translated strings in the same order as entries.
     """
+    # Mask tags for every entry
+    masked_texts: list[str] = []
+    tag_maps: list[list[str]] = []
+    for entry in entries:
+        masked, tags = mask_tags(entry["original"])
+        masked_texts.append(masked)
+        tag_maps.append(tags)
+
     if len(entries) == 1:
         # Single entry: use simple prompt
-        original = entries[0]["original"]
-        prompt = f"Translate to Traditional Chinese:\n{original}"
-        result = call_ollama(prompt, model)
-        return [strip_outer_quotes(result)]
+        prompt = f"Translate to Traditional Chinese:\n{masked_texts[0]}"
+        result = call_ollama(prompt, model, base_url=base_url)
+        translated = unmask_tags(clean_translation(result), tag_maps[0])
+        return [translated]
 
     # Build numbered prompt
     lines = []
-    for i, entry in enumerate(entries, 1):
-        lines.append(f"{i}|{entry['original']}")
+    for i, masked in enumerate(masked_texts, 1):
+        lines.append(f"{i}|{masked}")
     prompt = "Translate each line to Traditional Chinese:\n" + "\n".join(lines)
 
-    result = call_ollama(prompt, model, system=BATCH_SYSTEM_PROMPT)
+    result = call_ollama(prompt, model, system=BATCH_SYSTEM_PROMPT, base_url=base_url)
 
     # Parse numbered results
     translations = {}
@@ -236,19 +330,21 @@ def translate_batch(entries: list[dict], model: str) -> list[str]:
         m = re.match(r'^(\d+)\s*[|.:)\-]\s*(.+)$', line)
         if m:
             idx = int(m.group(1))
-            text = strip_outer_quotes(m.group(2))
+            text = clean_translation(m.group(2))
             translations[idx] = text
 
     # Build result list, falling back to single translation if parsing fails
     results = []
     for i, entry in enumerate(entries, 1):
         if i in translations:
-            results.append(translations[i])
+            translated = unmask_tags(translations[i], tag_maps[i - 1])
+            results.append(translated)
         else:
-            # Fallback: translate individually
-            prompt = f"Translate to Traditional Chinese:\n{entry['original']}"
-            text = call_ollama(prompt, model)
-            results.append(strip_outer_quotes(text))
+            # Fallback: translate individually (masked)
+            prompt = f"Translate to Traditional Chinese:\n{masked_texts[i - 1]}"
+            text = call_ollama(prompt, model, base_url=base_url)
+            translated = unmask_tags(clean_translation(text), tag_maps[i - 1])
+            results.append(translated)
     return results
 
 
@@ -261,6 +357,7 @@ def _apply_and_write(
     content: str,
     replacements: list[tuple[dict, str]],
     has_bom: bool,
+    has_crlf: bool = False,
 ) -> None:
     """Apply collected replacements to content and write to file."""
     replacements.sort(key=lambda r: r[0]["match"].start(), reverse=True)
@@ -269,24 +366,32 @@ def _apply_and_write(
         old_text = m.group(0)
         translated_escaped = escape_for_rpy(translated)
 
+        old_translation = entry.get("old_translation", "")
+        old_quoted = f'"{old_translation}"'
+        new_quoted = f'"{translated_escaped}"'
+
         if entry["kind"] == "dialogue":
             lines = old_text.split("\n")
             comment_line = lines[0]
             trans_line = lines[1]
-            new_trans_line = trans_line.replace('""', f'"{translated_escaped}"', 1)
+            new_trans_line = trans_line.replace(old_quoted, new_quoted, 1)
             new_text = comment_line + "\n" + new_trans_line
         else:
             lines = old_text.split("\n")
             old_line = lines[0]
             new_line = lines[1]
-            new_new_line = new_line.replace('""', f'"{translated_escaped}"', 1)
+            new_new_line = new_line.replace(old_quoted, new_quoted, 1)
             new_text = old_line + "\n" + new_new_line
 
         content = content[: m.start()] + new_text + content[m.end() :]
 
+    # Restore original line endings
+    if has_crlf:
+        content = content.replace("\n", "\r\n")
+
     encoding = "utf-8-sig" if has_bom else "utf-8"
     tmp_path = filepath.with_suffix(filepath.suffix + ".tmp")
-    tmp_path.write_text(content, encoding=encoding)
+    tmp_path.write_bytes(content.encode(encoding))
     tmp_path.replace(filepath)
 
 
@@ -295,26 +400,39 @@ def process_file(
     model: str,
     dry_run: bool = False,
     batch_size: int = 5,
+    base_url: str = "http://localhost:11434",
+    force: bool = False,
 ) -> int:
     """Process a single .rpy translation file.
 
+    When force=True, re-translate entries that already have translations.
     Returns the number of entries translated.
     """
     raw = filepath.read_bytes()
     has_bom = raw.startswith(b'\xef\xbb\xbf')
+    has_crlf = b'\r\n' in raw
     content = raw.decode("utf-8-sig")
-    entries = find_entries(content)
+    # Normalize line endings for consistent regex matching
+    if has_crlf:
+        content = content.replace('\r\n', '\n')
+    entries = find_entries(content, force=force)
 
     if not entries:
-        print(f"  No untranslated entries found in {filepath.name}")
+        msg = "No entries found" if force else "No untranslated entries found"
+        print(f"  {msg} in {filepath.name}")
         return 0
 
     total = len(entries)
     print(f"  Found {total} untranslated entries in {filepath.name}")
 
-    # Create backup before modifying (skip if backup already exists from a previous run)
+    # Create dated backup before modifying
     if not dry_run:
-        backup_path = filepath.with_suffix(filepath.suffix + ".bak")
+        backup_dir = filepath.parent / "bak"
+        backup_dir.mkdir(exist_ok=True)
+        date_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
+        stem = filepath.stem  # e.g. "sleep"
+        suffix = filepath.suffix  # e.g. ".rpy"
+        backup_path = backup_dir / f"{stem}_{date_tag}{suffix}"
         if not backup_path.exists():
             shutil.copy2(filepath, backup_path)
 
@@ -330,37 +448,33 @@ def process_file(
             print(f"  Translating {i + 1}-{batch_end}/{total}...", end="", flush=True)
             start_time = time.time()
 
-            translations = translate_batch(batch, model)
+            translations = translate_batch(batch, model, base_url=base_url)
             elapsed = time.time() - start_time
 
             for j, (entry, translated) in enumerate(zip(batch, translations)):
                 idx = i + j + 1
                 original = entry["original"]
 
-                # Skip empty translations
+                # Fallback to original on empty translation
                 if not translated.strip():
-                    print(f"\n  WARNING [{idx}/{total}]: Empty translation, skipping.")
-                    continue
+                    print(f"\n  WARNING [{idx}/{total}]: Empty translation, using original.")
+                    translated = original
 
-                # Validate tags
+                # Validate tags (safety net after unmask)
                 valid, msg = validate_tags(original, translated)
                 if not valid:
                     print(f"\n  WARNING [{idx}/{total}]: Tag mismatch! {msg}")
                     print(f"    Original:   {original}")
                     print(f"    Translated: {translated}")
-                    # Retry once individually with explicit tag reminder
-                    retry_prompt = (
-                        f"Translate to Traditional Chinese. "
-                        f"You MUST keep these tags exactly: {extract_tags(original)}\n"
-                        f"{original}"
-                    )
-                    translated = call_ollama(retry_prompt, model)
-                    translated = strip_outer_quotes(translated)
+                    # Retry once individually with masked text
+                    masked, tags = mask_tags(original)
+                    retry_prompt = f"Translate to Traditional Chinese:\n{masked}"
+                    translated = call_ollama(retry_prompt, model, base_url=base_url)
+                    translated = unmask_tags(clean_translation(translated), tags)
                     valid2, msg2 = validate_tags(original, translated)
                     if not valid2:
-                        print(f"  RETRY FAILED: Still missing tags: {msg2}")
-                        print(f"    Skipping this entry.")
-                        continue
+                        print(f"  RETRY FAILED: Still missing tags: {msg2}, using original.")
+                        translated = original
                     else:
                         print(f"  RETRY OK: {translated}")
 
@@ -380,7 +494,7 @@ def process_file(
         print(f"\n  Interrupted.", file=sys.stderr)
         if replacements and not dry_run:
             print(f"  Saving {len(replacements)} completed translations...")
-            _apply_and_write(filepath, content, replacements, has_bom)
+            _apply_and_write(filepath, content, replacements, has_bom, has_crlf)
             print(f"  Partial result saved to {filepath.name}")
         raise TranslationStopped(translated_count)
     except OllamaError as e:
@@ -388,7 +502,7 @@ def process_file(
         print("  Make sure Ollama is running: ollama serve", file=sys.stderr)
         if replacements and not dry_run:
             print(f"  Saving {len(replacements)} completed translations before exiting...")
-            _apply_and_write(filepath, content, replacements, has_bom)
+            _apply_and_write(filepath, content, replacements, has_bom, has_crlf)
             print(f"  Partial result saved to {filepath.name}")
         raise TranslationStopped(translated_count) from e
 
@@ -399,7 +513,7 @@ def process_file(
     if not replacements:
         return 0
 
-    _apply_and_write(filepath, content, replacements, has_bom)
+    _apply_and_write(filepath, content, replacements, has_bom, has_crlf)
     print(f"  Wrote {translated_count} translations to {filepath.name}")
 
     return translated_count
@@ -410,6 +524,8 @@ def process_file(
 # ---------------------------------------------------------------------------
 
 def main():
+    config = load_config()
+
     parser = argparse.ArgumentParser(
         description="Translate Ren'Py .rpy files from English to Traditional Chinese using Ollama."
     )
@@ -419,9 +535,14 @@ def main():
         help="Path to a .rpy file or a directory containing .rpy files.",
     )
     parser.add_argument(
+        "--host",
+        default=config["ollama_host"],
+        help=f"Ollama API base URL (default from config: {config['ollama_host']}).",
+    )
+    parser.add_argument(
         "--model",
-        default="qwen2.5:14b",
-        help="Ollama model to use (default: qwen2.5:14b)",
+        default=config["model"],
+        help=f"Ollama model to use (default from config: {config['model']}).",
     )
     parser.add_argument(
         "--dry-run",
@@ -431,17 +552,20 @@ def main():
     parser.add_argument(
         "--batch-size",
         type=int,
-        default=5,
+        default=config["batch_size"],
         choices=range(1, 21),
         metavar="N",
-        help="Number of entries to translate per API call (1-20, default: 5).",
+        help=f"Number of entries to translate per API call (1-20, default from config: {config['batch_size']}).",
     )
     parser.add_argument(
-        "--recursive",
+        "--force",
         action="store_true",
-        help="Recursively search subdirectories for .rpy files.",
+        help="Re-translate entries that already have translations.",
     )
     args = parser.parse_args()
+
+    # Strip trailing slash from host URL
+    base_url = args.host.rstrip("/")
 
     path: Path = args.path
     if path.is_file():
@@ -450,8 +574,7 @@ def main():
             sys.exit(1)
         files = [path]
     elif path.is_dir():
-        glob_fn = path.rglob if args.recursive else path.glob
-        files = sorted(glob_fn("*.rpy"))
+        files = sorted(path.glob("*.rpy"), key=lambda f: f.stat().st_size)
         if not files:
             print(f"Error: No .rpy files found in {path}", file=sys.stderr)
             sys.exit(1)
@@ -465,7 +588,7 @@ def main():
     try:
         for filepath in files:
             print(f"\nProcessing {filepath}...")
-            count = process_file(filepath, args.model, args.dry_run, args.batch_size)
+            count = process_file(filepath, args.model, args.dry_run, args.batch_size, base_url, args.force)
             total_translated += count
     except TranslationStopped as e:
         total_translated += e.translated_count
