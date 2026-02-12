@@ -153,7 +153,7 @@ def mask_tags(text: str) -> tuple[str, list[str]]:
     tags: list[str] = []
     def replacer(m: re.Match) -> str:
         tags.append(m.group(0))
-        return f"<{len(tags)}>"
+        return f"<#{len(tags)}>"
     masked = TAG_RE.sub(replacer, text)
     return masked, tags
 
@@ -161,7 +161,7 @@ def mask_tags(text: str) -> tuple[str, list[str]]:
 def unmask_tags(text: str, tags: list[str]) -> str:
     """Restore numbered placeholders back to original tags."""
     for i, tag in enumerate(tags, 1):
-        text = text.replace(f"<{i}>", tag, 1)
+        text = text.replace(f"<#{i}>", tag, 1)
     return text
 
 
@@ -246,8 +246,8 @@ You are a professional English to Traditional Chinese (繁體中文) translator 
 
 Rules:
 1. Translate the English text into natural, fluent Traditional Chinese.
-2. Keep any <N> placeholders (e.g. <1>, <2>) exactly where they are. Do NOT translate, remove, or reorder them.
-3. Keep \\n as \\n (literal newline markers).
+2. Keep any <#N> placeholders (e.g. <#1>, <#2>) exactly where they are. Do NOT translate, remove, or reorder them.
+3. Keep \\n as \\n (literal newline markers). Do NOT add line breaks.
 4. Output ONLY the translated text, nothing else. No quotes, no explanations."""
 
 BATCH_SYSTEM_PROMPT = """\
@@ -255,8 +255,8 @@ You are a professional English to Traditional Chinese (繁體中文) translator 
 
 Rules:
 1. Translate each English line into natural, fluent Traditional Chinese.
-2. Keep any <N> placeholders (e.g. <1>, <2>) exactly where they are. Do NOT translate, remove, or reorder them.
-3. Keep \\n as \\n (literal newline markers).
+2. Keep any <#N> placeholders (e.g. <#1>, <#2>) exactly where they are. Do NOT translate, remove, or reorder them.
+3. Keep \\n as \\n (literal newline markers). Do NOT add line breaks.
 4. You will receive lines numbered like 1|text. Output translations in the same numbered format.
 5. Output ONLY the numbered translations. No extra commentary."""
 
@@ -370,18 +370,9 @@ def _apply_and_write(
         old_quoted = f'"{old_translation}"'
         new_quoted = f'"{translated_escaped}"'
 
-        if entry["kind"] == "dialogue":
-            lines = old_text.split("\n")
-            comment_line = lines[0]
-            trans_line = lines[1]
-            new_trans_line = trans_line.replace(old_quoted, new_quoted, 1)
-            new_text = comment_line + "\n" + new_trans_line
-        else:
-            lines = old_text.split("\n")
-            old_line = lines[0]
-            new_line = lines[1]
-            new_new_line = new_line.replace(old_quoted, new_quoted, 1)
-            new_text = old_line + "\n" + new_new_line
+        lines = old_text.split("\n")
+        lines[1] = lines[1].replace(old_quoted, new_quoted, 1)
+        new_text = "\n".join(lines)
 
         content = content[: m.start()] + new_text + content[m.end() :]
 
@@ -423,7 +414,8 @@ def process_file(
         return 0
 
     total = len(entries)
-    print(f"  Found {total} untranslated entries in {filepath.name}")
+    label = "entries (force)" if force else "untranslated entries"
+    print(f"  Found {total} {label} in {filepath.name}")
 
     # Create dated backup before modifying
     if not dry_run:
@@ -491,7 +483,7 @@ def process_file(
             i = batch_end
 
     except KeyboardInterrupt:
-        print(f"\n  Interrupted.", file=sys.stderr)
+        print("\n  Interrupted.", file=sys.stderr)
         if replacements and not dry_run:
             print(f"  Saving {len(replacements)} completed translations...")
             _apply_and_write(filepath, content, replacements, has_bom, has_crlf)
@@ -569,7 +561,7 @@ def main():
 
     path: Path = args.path
     if path.is_file():
-        if not path.suffix == ".rpy":
+        if path.suffix != ".rpy":
             print(f"Error: {path} is not a .rpy file.", file=sys.stderr)
             sys.exit(1)
         files = [path]
@@ -588,7 +580,11 @@ def main():
     try:
         for filepath in files:
             print(f"\nProcessing {filepath}...")
-            count = process_file(filepath, args.model, args.dry_run, args.batch_size, base_url, args.force)
+            count = process_file(
+                filepath, args.model,
+                dry_run=args.dry_run, batch_size=args.batch_size,
+                base_url=base_url, force=args.force,
+            )
             total_translated += count
     except TranslationStopped as e:
         total_translated += e.translated_count
