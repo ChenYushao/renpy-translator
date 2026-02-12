@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ren'Py translation tool: fills empty translation entries using Ollama (Qwen2.5)."""
+"""Ren'Py translation tool: fills empty translation entries using Ollama (Qwen3)."""
 
 import argparse
 import json
@@ -15,10 +15,10 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_CONFIG = {
     "ollama_host": "http://localhost:11434",
-    "model": "qwen2.5:14b",
+    "model": "qwen3:14b",
     "batch_size": 5,
     "context_lines": 5,   # preceding dialogue lines as translation context
-    "num_ctx": 4096,       # Ollama context window tokens
+    "num_ctx": 8192,       # Ollama context window tokens
 }
 
 
@@ -297,20 +297,22 @@ Rules:
 
 def call_ollama(prompt: str, model: str, system: str = SYSTEM_PROMPT,
                  base_url: str = "http://localhost:11434",
-                 num_ctx: int = 4096) -> str:
+                 num_ctx: int = 8192) -> str:
     """Call Ollama generate API and return the response text."""
     payload = {
         "model": model,
         "prompt": prompt,
         "system": system,
         "stream": False,
+        "think": False,
         "options": {
-            "temperature": 0.3,
-            "num_predict": 2048,
+            "temperature": 0.7,
+            "num_predict": 4096,
             "num_ctx": num_ctx,
             "top_p": 0.8,
-            "repeat_penalty": 1.05,
             "top_k": 20,
+            "min_p": 0.0,
+            "presence_penalty": 1.5,
         },
     }
     data = json.dumps(payload).encode("utf-8")
@@ -332,7 +334,7 @@ def call_ollama(prompt: str, model: str, system: str = SYSTEM_PROMPT,
 def translate_batch(entries: list[dict], model: str,
                     base_url: str = "http://localhost:11434",
                     context: list[tuple[str, str]] | None = None,
-                    num_ctx: int = 4096) -> list[str]:
+                    num_ctx: int = 8192) -> list[str]:
     """Translate a batch of entries using numbered format.
 
     Tags are masked before sending to the LLM and restored afterwards.
@@ -458,7 +460,7 @@ def process_file(
     base_url: str = "http://localhost:11434",
     force: bool = False,
     context_lines: int = 5,
-    num_ctx: int = 4096,
+    num_ctx: int = 8192,
 ) -> int:
     """Process a single .rpy translation file.
 

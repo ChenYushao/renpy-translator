@@ -1,7 +1,7 @@
 {
   "ollama_host": "http://192.168.68.53:11434",
-  "model": "qwen2.5:14b",
-  "batch_size": 10,
+  "model": "qwen3:14b",
+  "batch_size": 5,
   "context_lines": 5,
-  "num_ctx": 4096
+  "num_ctx": 8192
 }
