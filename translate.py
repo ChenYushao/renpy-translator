@@ -4,6 +4,7 @@
 import argparse
 import json
 import re
+import shutil
 import sys
 import time
 import urllib.request
@@ -23,7 +24,7 @@ from pathlib import Path
 #     ""
 DIALOGUE_RE = re.compile(
     r'^(?P<comment_indent> +)# (?P<speaker>\S+ )?"(?P<original>.*)"$\n'
-    r'^(?P<line_indent> +)(?P<speaker2>\S+ )?"(?P<translation>)"$',
+    r'^(?P<line_indent> +)(?:\S+ )?"(?P<translation>)"$',
     re.MULTILINE,
 )
 
@@ -78,27 +79,72 @@ def extract_tags(text: str) -> list[str]:
 
 
 def validate_tags(original: str, translated: str) -> tuple[bool, str]:
-    """Check that all tags in original are preserved in translated."""
+    """Check that all tags in original are preserved in translated and no extras added."""
     orig_tags = extract_tags(original)
     trans_tags = extract_tags(translated)
 
-    missing = []
-    # Check each original tag appears in translated (order-independent, count-aware)
+    # Check missing tags (in original but not in translated)
     remaining = list(trans_tags)
+    missing = []
     for tag in orig_tags:
         if tag in remaining:
             remaining.remove(tag)
         else:
             missing.append(tag)
 
+    # Check extra tags (in translated but not in original)
+    remaining2 = list(orig_tags)
+    extra = []
+    for tag in trans_tags:
+        if tag in remaining2:
+            remaining2.remove(tag)
+        else:
+            extra.append(tag)
+
+    problems = []
     if missing:
-        return False, f"Missing tags: {missing}"
+        problems.append(f"Missing tags: {missing}")
+    if extra:
+        problems.append(f"Extra tags: {extra}")
+
+    if problems:
+        return False, "; ".join(problems)
     return True, ""
+
+
+def escape_for_rpy(text: str) -> str:
+    """Escape text for safe insertion into a Ren'Py double-quoted string."""
+    # Convert actual newlines to \n escape sequences
+    text = text.replace('\n', '\\n')
+    # Escape unescaped double quotes
+    text = re.sub(r'(?<!\\)"', '\\"', text)
+    return text
+
+
+def strip_outer_quotes(text: str) -> str:
+    """Remove at most one layer of surrounding quotes from LLM output."""
+    text = text.strip()
+    if len(text) >= 2:
+        if (text[0] == '"' and text[-1] == '"') or (text[0] == "'" and text[-1] == "'"):
+            text = text[1:-1]
+    return text
 
 
 # ---------------------------------------------------------------------------
 # Ollama API
 # ---------------------------------------------------------------------------
+
+
+class OllamaError(Exception):
+    """Error communicating with Ollama API."""
+    pass
+
+
+class TranslationStopped(Exception):
+    """Raised when translation is interrupted but partial work may have been saved."""
+    def __init__(self, translated_count: int):
+        self.translated_count = translated_count
+
 
 SYSTEM_PROMPT = """\
 You are a professional English to Traditional Chinese (繁體中文) translator for a visual novel game.
@@ -154,13 +200,13 @@ def call_ollama(prompt: str, model: str, system: str = SYSTEM_PROMPT) -> str:
         with urllib.request.urlopen(req, timeout=120) as resp:
             result = json.loads(resp.read().decode("utf-8"))
             return result.get("response", "").strip()
-    except urllib.error.URLError as e:
-        print(f"\n  Error connecting to Ollama: {e}", file=sys.stderr)
-        print("  Make sure Ollama is running: ollama serve", file=sys.stderr)
-        sys.exit(1)
+    except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
+        raise OllamaError(f"Error connecting to Ollama: {e}") from e
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        raise OllamaError(f"Invalid response from Ollama: {e}") from e
 
 
-def translate_batch(entries: list[dict], model: str, batch_size: int = 5) -> list[str]:
+def translate_batch(entries: list[dict], model: str) -> list[str]:
     """Translate a batch of entries using numbered format.
 
     Returns a list of translated strings in the same order as entries.
@@ -170,9 +216,7 @@ def translate_batch(entries: list[dict], model: str, batch_size: int = 5) -> lis
         original = entries[0]["original"]
         prompt = f"Translate to Traditional Chinese:\n{original}"
         result = call_ollama(prompt, model)
-        # Clean up: remove surrounding quotes if model added them
-        result = result.strip().strip('"').strip("'")
-        return [result]
+        return [strip_outer_quotes(result)]
 
     # Build numbered prompt
     lines = []
@@ -192,7 +236,7 @@ def translate_batch(entries: list[dict], model: str, batch_size: int = 5) -> lis
         m = re.match(r'^(\d+)\s*[|.:)\-]\s*(.+)$', line)
         if m:
             idx = int(m.group(1))
-            text = m.group(2).strip().strip('"').strip("'")
+            text = strip_outer_quotes(m.group(2))
             translations[idx] = text
 
     # Build result list, falling back to single translation if parsing fails
@@ -204,14 +248,47 @@ def translate_batch(entries: list[dict], model: str, batch_size: int = 5) -> lis
             # Fallback: translate individually
             prompt = f"Translate to Traditional Chinese:\n{entry['original']}"
             text = call_ollama(prompt, model)
-            text = text.strip().strip('"').strip("'")
-            results.append(text)
+            results.append(strip_outer_quotes(text))
     return results
 
 
 # ---------------------------------------------------------------------------
 # File processing
 # ---------------------------------------------------------------------------
+
+def _apply_and_write(
+    filepath: Path,
+    content: str,
+    replacements: list[tuple[dict, str]],
+    has_bom: bool,
+) -> None:
+    """Apply collected replacements to content and write to file."""
+    replacements.sort(key=lambda r: r[0]["match"].start(), reverse=True)
+    for entry, translated in replacements:
+        m = entry["match"]
+        old_text = m.group(0)
+        translated_escaped = escape_for_rpy(translated)
+
+        if entry["kind"] == "dialogue":
+            lines = old_text.split("\n")
+            comment_line = lines[0]
+            trans_line = lines[1]
+            new_trans_line = trans_line.replace('""', f'"{translated_escaped}"', 1)
+            new_text = comment_line + "\n" + new_trans_line
+        else:
+            lines = old_text.split("\n")
+            old_line = lines[0]
+            new_line = lines[1]
+            new_new_line = new_line.replace('""', f'"{translated_escaped}"', 1)
+            new_text = old_line + "\n" + new_new_line
+
+        content = content[: m.start()] + new_text + content[m.end() :]
+
+    encoding = "utf-8-sig" if has_bom else "utf-8"
+    tmp_path = filepath.with_suffix(filepath.suffix + ".tmp")
+    tmp_path.write_text(content, encoding=encoding)
+    tmp_path.replace(filepath)
+
 
 def process_file(
     filepath: Path,
@@ -223,7 +300,9 @@ def process_file(
 
     Returns the number of entries translated.
     """
-    content = filepath.read_text(encoding="utf-8-sig")
+    raw = filepath.read_bytes()
+    has_bom = raw.startswith(b'\xef\xbb\xbf')
+    content = raw.decode("utf-8-sig")
     entries = find_entries(content)
 
     if not entries:
@@ -233,93 +312,94 @@ def process_file(
     total = len(entries)
     print(f"  Found {total} untranslated entries in {filepath.name}")
 
+    # Create backup before modifying (skip if backup already exists from a previous run)
+    if not dry_run:
+        backup_path = filepath.with_suffix(filepath.suffix + ".bak")
+        if not backup_path.exists():
+            shutil.copy2(filepath, backup_path)
+
     translated_count = 0
-    # We'll collect (match, translated_text) pairs, then apply in reverse order
     replacements = []
 
     i = 0
-    while i < total:
-        batch = entries[i : i + batch_size]
-        batch_end = i + len(batch)
+    try:
+        while i < total:
+            batch = entries[i : i + batch_size]
+            batch_end = i + len(batch)
 
-        print(f"  Translating {i + 1}-{batch_end}/{total}...", end="", flush=True)
-        start_time = time.time()
+            print(f"  Translating {i + 1}-{batch_end}/{total}...", end="", flush=True)
+            start_time = time.time()
 
-        translations = translate_batch(batch, model, batch_size)
-        elapsed = time.time() - start_time
+            translations = translate_batch(batch, model)
+            elapsed = time.time() - start_time
 
-        for j, (entry, translated) in enumerate(zip(batch, translations)):
-            idx = i + j + 1
-            original = entry["original"]
+            for j, (entry, translated) in enumerate(zip(batch, translations)):
+                idx = i + j + 1
+                original = entry["original"]
 
-            # Validate tags
-            valid, msg = validate_tags(original, translated)
-            if not valid:
-                print(f"\n  WARNING [{idx}/{total}]: Tag mismatch! {msg}")
-                print(f"    Original:   {original}")
-                print(f"    Translated: {translated}")
-                # Retry once individually with explicit tag reminder
-                retry_prompt = (
-                    f"Translate to Traditional Chinese. "
-                    f"You MUST keep these tags exactly: {extract_tags(original)}\n"
-                    f"{original}"
-                )
-                translated = call_ollama(retry_prompt, model)
-                translated = translated.strip().strip('"').strip("'")
-                valid2, msg2 = validate_tags(original, translated)
-                if not valid2:
-                    print(f"  RETRY FAILED: Still missing tags: {msg2}")
-                    print(f"    Skipping this entry.")
+                # Skip empty translations
+                if not translated.strip():
+                    print(f"\n  WARNING [{idx}/{total}]: Empty translation, skipping.")
                     continue
-                else:
-                    print(f"  RETRY OK: {translated}")
 
-            replacements.append((entry, translated))
-            translated_count += 1
+                # Validate tags
+                valid, msg = validate_tags(original, translated)
+                if not valid:
+                    print(f"\n  WARNING [{idx}/{total}]: Tag mismatch! {msg}")
+                    print(f"    Original:   {original}")
+                    print(f"    Translated: {translated}")
+                    # Retry once individually with explicit tag reminder
+                    retry_prompt = (
+                        f"Translate to Traditional Chinese. "
+                        f"You MUST keep these tags exactly: {extract_tags(original)}\n"
+                        f"{original}"
+                    )
+                    translated = call_ollama(retry_prompt, model)
+                    translated = strip_outer_quotes(translated)
+                    valid2, msg2 = validate_tags(original, translated)
+                    if not valid2:
+                        print(f"  RETRY FAILED: Still missing tags: {msg2}")
+                        print(f"    Skipping this entry.")
+                        continue
+                    else:
+                        print(f"  RETRY OK: {translated}")
 
-            if dry_run:
-                print(f"\n    [{idx}/{total}] {original}")
-                print(f"             → {translated}")
+                replacements.append((entry, translated))
+                translated_count += 1
 
-        if not dry_run:
-            print(f" done ({elapsed:.1f}s)")
+                if dry_run:
+                    print(f"\n    [{idx}/{total}] {original}")
+                    print(f"             → {translated}")
 
-        i = batch_end
+            if not dry_run:
+                print(f" done ({elapsed:.1f}s)")
+
+            i = batch_end
+
+    except KeyboardInterrupt:
+        print(f"\n  Interrupted.", file=sys.stderr)
+        if replacements and not dry_run:
+            print(f"  Saving {len(replacements)} completed translations...")
+            _apply_and_write(filepath, content, replacements, has_bom)
+            print(f"  Partial result saved to {filepath.name}")
+        raise TranslationStopped(translated_count)
+    except OllamaError as e:
+        print(f"\n  {e}", file=sys.stderr)
+        print("  Make sure Ollama is running: ollama serve", file=sys.stderr)
+        if replacements and not dry_run:
+            print(f"  Saving {len(replacements)} completed translations before exiting...")
+            _apply_and_write(filepath, content, replacements, has_bom)
+            print(f"  Partial result saved to {filepath.name}")
+        raise TranslationStopped(translated_count) from e
 
     if dry_run:
         print(f"\n  Dry run complete. {translated_count} entries would be translated.")
         return translated_count
 
-    # Apply replacements in reverse order (so positions remain valid)
-    replacements.sort(key=lambda r: r[0]["match"].start(), reverse=True)
-    for entry, translated in replacements:
-        m = entry["match"]
-        old_text = m.group(0)
+    if not replacements:
+        return 0
 
-        if entry["kind"] == "dialogue":
-            # Replace the empty "" in the speaker line
-            # Original match group 0 has two lines: comment + translation line
-            # We need to replace only the translation "" with the translated text
-            lines = old_text.split("\n")
-            comment_line = lines[0]
-            trans_line = lines[1]
-            # Replace the empty "" in the translation line
-            new_trans_line = trans_line.replace('""', f'"{translated}"', 1)
-            new_text = comment_line + "\n" + new_trans_line
-        else:
-            # String format: replace new "" with new "translated"
-            lines = old_text.split("\n")
-            old_line = lines[0]
-            new_line = lines[1]
-            new_new_line = new_line.replace('""', f'"{translated}"', 1)
-            new_text = old_line + "\n" + new_new_line
-
-        content = content[: m.start()] + new_text + content[m.end() :]
-
-    # Write to temp file first, then rename
-    tmp_path = filepath.with_suffix(filepath.suffix + ".tmp")
-    tmp_path.write_text(content, encoding="utf-8-sig")
-    tmp_path.replace(filepath)
+    _apply_and_write(filepath, content, replacements, has_bom)
     print(f"  Wrote {translated_count} translations to {filepath.name}")
 
     return translated_count
@@ -352,7 +432,14 @@ def main():
         "--batch-size",
         type=int,
         default=5,
-        help="Number of entries to translate per API call (default: 5).",
+        choices=range(1, 21),
+        metavar="N",
+        help="Number of entries to translate per API call (1-20, default: 5).",
+    )
+    parser.add_argument(
+        "--recursive",
+        action="store_true",
+        help="Recursively search subdirectories for .rpy files.",
     )
     args = parser.parse_args()
 
@@ -363,7 +450,8 @@ def main():
             sys.exit(1)
         files = [path]
     elif path.is_dir():
-        files = sorted(path.glob("*.rpy"))
+        glob_fn = path.rglob if args.recursive else path.glob
+        files = sorted(glob_fn("*.rpy"))
         if not files:
             print(f"Error: No .rpy files found in {path}", file=sys.stderr)
             sys.exit(1)
@@ -374,10 +462,15 @@ def main():
     total_translated = 0
     start_time = time.time()
 
-    for filepath in files:
-        print(f"\nProcessing {filepath.name}...")
-        count = process_file(filepath, args.model, args.dry_run, args.batch_size)
-        total_translated += count
+    try:
+        for filepath in files:
+            print(f"\nProcessing {filepath}...")
+            count = process_file(filepath, args.model, args.dry_run, args.batch_size)
+            total_translated += count
+    except TranslationStopped as e:
+        total_translated += e.translated_count
+    except KeyboardInterrupt:
+        print("\n  Interrupted.", file=sys.stderr)
 
     elapsed = time.time() - start_time
     print(f"\nDone. Translated {total_translated} entries in {elapsed:.1f}s.")
