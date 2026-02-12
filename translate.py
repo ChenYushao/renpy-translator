@@ -17,6 +17,8 @@ DEFAULT_CONFIG = {
     "ollama_host": "http://localhost:11434",
     "model": "qwen2.5:14b",
     "batch_size": 5,
+    "context_lines": 5,   # preceding dialogue lines as translation context
+    "num_ctx": 4096,       # Ollama context window tokens
 }
 
 
@@ -96,7 +98,7 @@ def find_entries(content: str, force: bool = False) -> list[dict]:
 
     for m in DIALOGUE_RE.finditer(content):
         original = m.group("original")
-        if not original.strip():
+        if not original:
             continue
         seen_positions.add(m.start())
         entries.append({"original": original, "old_translation": "",
@@ -104,7 +106,7 @@ def find_entries(content: str, force: bool = False) -> list[dict]:
 
     for m in STRING_RE.finditer(content):
         original = m.group("original")
-        if not original.strip():
+        if not original:
             continue
         seen_positions.add(m.start())
         entries.append({"original": original, "old_translation": "",
@@ -115,7 +117,7 @@ def find_entries(content: str, force: bool = False) -> list[dict]:
             if m.start() in seen_positions:
                 continue
             original = m.group("original")
-            if not original.strip():
+            if not original:
                 continue
             entries.append({"original": original,
                             "old_translation": m.group("translation"),
@@ -125,7 +127,7 @@ def find_entries(content: str, force: bool = False) -> list[dict]:
             if m.start() in seen_positions:
                 continue
             original = m.group("original")
-            if not original.strip():
+            if not original:
                 continue
             entries.append({"original": original,
                             "old_translation": m.group("translation"),
@@ -140,7 +142,12 @@ def find_entries(content: str, force: bool = False) -> list[dict]:
 # Ren'Py tag validation
 # ---------------------------------------------------------------------------
 
-TAG_RE = re.compile(r'\{[^}]+\}|\[[^\]]+\]')
+TAG_RE = re.compile(r'\{[^}]+\}|\[[^\]]+\]|\\n')
+
+
+def _is_whitespace_content(text: str) -> bool:
+    """Check if text contains only whitespace after removing Ren'Py tags."""
+    return not TAG_RE.sub('', text).strip()
 
 
 def extract_tags(text: str) -> list[str]:
@@ -163,6 +170,29 @@ def unmask_tags(text: str, tags: list[str]) -> str:
     for i, tag in enumerate(tags, 1):
         text = text.replace(f"<#{i}>", tag, 1)
     return text
+
+
+_LEADING_TAGS_RE = re.compile(r'^((?:\{[^}]+\}|\[[^\]]+\])+)')
+_TRAILING_TAGS_RE = re.compile(r'((?:\{[^}]+\}|\[[^\]]+\])+)([.?!。？！…～~]*)$')
+
+
+def strip_boundary_tags(text: str) -> tuple[str, str, str]:
+    """Strip leading/trailing {…} tags (and trailing punctuation after them).
+    Returns (prefix, core, suffix).
+    """
+    prefix = ""
+    m = _LEADING_TAGS_RE.match(text)
+    if m:
+        prefix = m.group(1)
+        text = text[m.end():]
+
+    suffix = ""
+    m = _TRAILING_TAGS_RE.search(text)
+    if m:
+        suffix = m.group(1) + m.group(2)   # tags + punct
+        text = text[:m.start()]
+
+    return prefix, text, suffix
 
 
 def validate_tags(original: str, translated: str) -> tuple[bool, str]:
@@ -242,27 +272,32 @@ class TranslationStopped(Exception):
 
 
 SYSTEM_PROMPT = """\
-You are a professional English to Traditional Chinese (繁體中文) translator for a visual novel game.
+You are a professional English to Traditional Chinese (繁體中文) translator specializing in dialogue from a visual novel game.
+Use a conversational, natural tone appropriate for game dialogue.
 
 Rules:
 1. Translate the English text into natural, fluent Traditional Chinese.
 2. Keep any <#N> placeholders (e.g. <#1>, <#2>) exactly where they are. Do NOT translate, remove, or reorder them.
-3. Keep \\n as \\n (literal newline markers). Do NOT add line breaks.
-4. Output ONLY the translated text, nothing else. No quotes, no explanations."""
+3. Do NOT add line breaks.
+4. Output ONLY the translated text, nothing else. No quotes, no explanations.
+5. You may receive preceding dialogue lines for context — use them to maintain consistency but do NOT translate them."""
 
 BATCH_SYSTEM_PROMPT = """\
-You are a professional English to Traditional Chinese (繁體中文) translator for a visual novel game.
+You are a professional English to Traditional Chinese (繁體中文) translator specializing in dialogue from a visual novel game.
+Use a conversational, natural tone appropriate for game dialogue.
 
 Rules:
 1. Translate each English line into natural, fluent Traditional Chinese.
 2. Keep any <#N> placeholders (e.g. <#1>, <#2>) exactly where they are. Do NOT translate, remove, or reorder them.
-3. Keep \\n as \\n (literal newline markers). Do NOT add line breaks.
+3. Do NOT add line breaks.
 4. You will receive lines numbered like 1|text. Output translations in the same numbered format.
-5. Output ONLY the numbered translations. No extra commentary."""
+5. Output ONLY the numbered translations. No extra commentary.
+6. You may receive preceding dialogue lines for context — use them to maintain consistency but do NOT translate them."""
 
 
 def call_ollama(prompt: str, model: str, system: str = SYSTEM_PROMPT,
-                 base_url: str = "http://localhost:11434") -> str:
+                 base_url: str = "http://localhost:11434",
+                 num_ctx: int = 4096) -> str:
     """Call Ollama generate API and return the response text."""
     payload = {
         "model": model,
@@ -272,6 +307,10 @@ def call_ollama(prompt: str, model: str, system: str = SYSTEM_PROMPT,
         "options": {
             "temperature": 0.3,
             "num_predict": 2048,
+            "num_ctx": num_ctx,
+            "top_p": 0.8,
+            "repeat_penalty": 1.05,
+            "top_k": 20,
         },
     }
     data = json.dumps(payload).encode("utf-8")
@@ -291,34 +330,57 @@ def call_ollama(prompt: str, model: str, system: str = SYSTEM_PROMPT,
 
 
 def translate_batch(entries: list[dict], model: str,
-                    base_url: str = "http://localhost:11434") -> list[str]:
+                    base_url: str = "http://localhost:11434",
+                    context: list[tuple[str, str]] | None = None,
+                    num_ctx: int = 4096) -> list[str]:
     """Translate a batch of entries using numbered format.
 
     Tags are masked before sending to the LLM and restored afterwards.
+    context: list of (original, translated) pairs from preceding dialogue for reference.
     Returns a list of translated strings in the same order as entries.
     """
-    # Mask tags for every entry
+    # Strip boundary tags, then mask remaining inner tags
     masked_texts: list[str] = []
     tag_maps: list[list[str]] = []
+    boundary_maps: list[tuple[str, str]] = []
+    ws_maps: list[tuple[str, str]] = []  # (leading_ws, trailing_ws)
     for entry in entries:
-        masked, tags = mask_tags(entry["original"])
-        masked_texts.append(masked)
+        prefix, core, suffix = strip_boundary_tags(entry["original"])
+        masked, tags = mask_tags(core)
+        # Preserve leading/trailing whitespace from core
+        lstripped = masked.lstrip()
+        leading_ws = masked[:len(masked) - len(lstripped)]
+        rstripped = masked.rstrip()
+        trailing_ws = masked[len(rstripped):]
+        masked_texts.append(masked.strip())
         tag_maps.append(tags)
+        boundary_maps.append((prefix, suffix))
+        ws_maps.append((leading_ws, trailing_ws))
+
+    # Build context block from preceding translations
+    context_block = ""
+    if context:
+        ctx_lines = []
+        for orig, trans in context:
+            ctx_lines.append(f"- \"{orig}\" → \"{trans}\"")
+        context_block = "Preceding dialogue (for reference, do NOT translate):\n" + "\n".join(ctx_lines) + "\n\n"
 
     if len(entries) == 1:
         # Single entry: use simple prompt
-        prompt = f"Translate to Traditional Chinese:\n{masked_texts[0]}"
-        result = call_ollama(prompt, model, base_url=base_url)
-        translated = unmask_tags(clean_translation(result), tag_maps[0])
+        prompt = context_block + f"Translate to Traditional Chinese:\n{masked_texts[0]}"
+        result = call_ollama(prompt, model, base_url=base_url, num_ctx=num_ctx)
+        prefix, suffix = boundary_maps[0]
+        leading_ws, trailing_ws = ws_maps[0]
+        translated = prefix + leading_ws + unmask_tags(clean_translation(result), tag_maps[0]) + trailing_ws + suffix
         return [translated]
 
     # Build numbered prompt
     lines = []
     for i, masked in enumerate(masked_texts, 1):
         lines.append(f"{i}|{masked}")
-    prompt = "Translate each line to Traditional Chinese:\n" + "\n".join(lines)
+    prompt = context_block + "Translate each line to Traditional Chinese:\n" + "\n".join(lines)
 
-    result = call_ollama(prompt, model, system=BATCH_SYSTEM_PROMPT, base_url=base_url)
+    result = call_ollama(prompt, model, system=BATCH_SYSTEM_PROMPT, base_url=base_url, num_ctx=num_ctx)
 
     # Parse numbered results
     translations = {}
@@ -336,14 +398,16 @@ def translate_batch(entries: list[dict], model: str,
     # Build result list, falling back to single translation if parsing fails
     results = []
     for i, entry in enumerate(entries, 1):
+        prefix, suffix = boundary_maps[i - 1]
+        leading_ws, trailing_ws = ws_maps[i - 1]
         if i in translations:
-            translated = unmask_tags(translations[i], tag_maps[i - 1])
+            translated = prefix + leading_ws + unmask_tags(translations[i], tag_maps[i - 1]) + trailing_ws + suffix
             results.append(translated)
         else:
             # Fallback: translate individually (masked)
-            prompt = f"Translate to Traditional Chinese:\n{masked_texts[i - 1]}"
-            text = call_ollama(prompt, model, base_url=base_url)
-            translated = unmask_tags(clean_translation(text), tag_maps[i - 1])
+            prompt = context_block + f"Translate to Traditional Chinese:\n{masked_texts[i - 1]}"
+            text = call_ollama(prompt, model, base_url=base_url, num_ctx=num_ctx)
+            translated = prefix + leading_ws + unmask_tags(clean_translation(text), tag_maps[i - 1]) + trailing_ws + suffix
             results.append(translated)
     return results
 
@@ -393,6 +457,8 @@ def process_file(
     batch_size: int = 5,
     base_url: str = "http://localhost:11434",
     force: bool = False,
+    context_lines: int = 5,
+    num_ctx: int = 4096,
 ) -> int:
     """Process a single .rpy translation file.
 
@@ -408,14 +474,20 @@ def process_file(
         content = content.replace('\r\n', '\n')
     entries = find_entries(content, force=force)
 
-    if not entries:
+    # Handle whitespace-only entries (including tag + whitespace): copy original directly
+    whitespace_entries = [e for e in entries if _is_whitespace_content(e["original"])]
+    entries = [e for e in entries if not _is_whitespace_content(e["original"])]
+    whitespace_replacements = [(e, e["original"]) for e in whitespace_entries]
+
+    if not entries and not whitespace_entries:
         msg = "No entries found" if force else "No untranslated entries found"
         print(f"  {msg} in {filepath.name}")
         return 0
 
     total = len(entries)
     label = "entries (force)" if force else "untranslated entries"
-    print(f"  Found {total} {label} in {filepath.name}")
+    if total:
+        print(f"  Found {total} {label} in {filepath.name}")
 
     # Create dated backup before modifying
     if not dry_run:
@@ -428,9 +500,12 @@ def process_file(
         if not backup_path.exists():
             shutil.copy2(filepath, backup_path)
 
-    translated_count = 0
-    replacements = []
+    replacements = list(whitespace_replacements)
+    translated_count = len(whitespace_replacements)
+    if whitespace_replacements:
+        print(f"  Copied {len(whitespace_replacements)} whitespace-only entries as-is")
 
+    recent_translations: list[tuple[str, str]] = []  # (original, translated) for context
     i = 0
     try:
         while i < total:
@@ -440,7 +515,8 @@ def process_file(
             print(f"  Translating {i + 1}-{batch_end}/{total}...", end="", flush=True)
             start_time = time.time()
 
-            translations = translate_batch(batch, model, base_url=base_url)
+            ctx = recent_translations[-context_lines:] if context_lines > 0 else None
+            translations = translate_batch(batch, model, base_url=base_url, context=ctx, num_ctx=num_ctx)
             elapsed = time.time() - start_time
 
             for j, (entry, translated) in enumerate(zip(batch, translations)):
@@ -459,10 +535,13 @@ def process_file(
                     print(f"    Original:   {original}")
                     print(f"    Translated: {translated}")
                     # Retry once individually with masked text
-                    masked, tags = mask_tags(original)
-                    retry_prompt = f"Translate to Traditional Chinese:\n{masked}"
-                    translated = call_ollama(retry_prompt, model, base_url=base_url)
-                    translated = unmask_tags(clean_translation(translated), tags)
+                    prefix, core, suffix = strip_boundary_tags(original)
+                    masked, tags = mask_tags(core)
+                    core_leading = masked[:len(masked) - len(masked.lstrip())]
+                    core_trailing = masked[len(masked.rstrip()):]
+                    retry_prompt = f"Translate to Traditional Chinese:\n{masked.strip()}"
+                    translated = call_ollama(retry_prompt, model, base_url=base_url, num_ctx=num_ctx)
+                    translated = prefix + core_leading + unmask_tags(clean_translation(translated), tags) + core_trailing + suffix
                     valid2, msg2 = validate_tags(original, translated)
                     if not valid2:
                         print(f"  RETRY FAILED: Still missing tags: {msg2}, using original.")
@@ -472,6 +551,7 @@ def process_file(
 
                 replacements.append((entry, translated))
                 translated_count += 1
+                recent_translations.append((original, translated))
 
                 if dry_run:
                     print(f"\n    [{idx}/{total}] {original}")
@@ -580,11 +660,17 @@ def main():
     try:
         for filepath in files:
             print(f"\nProcessing {filepath}...")
+            file_start = time.time()
             count = process_file(
                 filepath, args.model,
                 dry_run=args.dry_run, batch_size=args.batch_size,
                 base_url=base_url, force=args.force,
+                context_lines=config["context_lines"],
+                num_ctx=config["num_ctx"],
             )
+            file_elapsed = time.time() - file_start
+            if count > 0:
+                print(f"  {filepath.name}: {count} entries in {file_elapsed:.1f}s")
             total_translated += count
     except TranslationStopped as e:
         total_translated += e.translated_count
