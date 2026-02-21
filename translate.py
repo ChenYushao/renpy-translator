@@ -53,15 +53,15 @@ def load_config() -> dict:
 #     # "english text"
 #     ""
 DIALOGUE_RE = re.compile(
-    r'^(?P<comment_indent> +)# (?P<speaker>\S+ )?"(?P<original>.*)"$\n'
-    r'^(?P<line_indent> +)(?:\S+ )?"(?P<translation>)"$',
+    r'^(?P<comment_indent> +)# (?P<speaker>\S+ )?"(?P<original>.*)".*$\n'
+    r'^(?P<line_indent> +)(?:\S+ )?"(?P<translation>)".*$',
     re.MULTILINE,
 )
 
 # Force-mode: match entries that already have translations
 DIALOGUE_FILLED_RE = re.compile(
-    r'^(?P<comment_indent> +)# (?P<speaker>\S+ )?"(?P<original>.*)"$\n'
-    r'^(?P<line_indent> +)(?:\S+ )?"(?P<translation>.+)"$',
+    r'^(?P<comment_indent> +)# (?P<speaker>\S+ )?"(?P<original>.*)".*$\n'
+    r'^(?P<line_indent> +)(?:\S+ )?"(?P<translation>.+)".*$',
     re.MULTILINE,
 )
 
@@ -155,6 +155,16 @@ def extract_tags(text: str) -> list[str]:
     return TAG_RE.findall(text)
 
 
+_POSSESSIVE_RE = re.compile(r"(\[[^\]]+\])'s\b")
+
+
+def preprocess_for_translation(text: str) -> str:
+    """Pre-process text before sending to LLM."""
+    # [tag]'s → [tag]的 (English possessive → Chinese possessive)
+    text = _POSSESSIVE_RE.sub(r"\1的", text)
+    return text
+
+
 def mask_tags(text: str) -> tuple[str, list[str]]:
     """Replace Ren'Py tags with numbered placeholders."""
     tags: list[str] = []
@@ -169,6 +179,8 @@ def unmask_tags(text: str, tags: list[str]) -> str:
     """Restore numbered placeholders back to original tags."""
     for i, tag in enumerate(tags, 1):
         text = text.replace(f"<#{i}>", tag, 1)
+    # Remove any hallucinated <#N> placeholders from LLM output
+    text = re.sub(r'<#\d+>', '', text)
     return text
 
 
@@ -177,7 +189,7 @@ _TRAILING_TAGS_RE = re.compile(r'((?:\{[^}]+\}|\[[^\]]+\])+)([.?!。？！…～
 
 
 def strip_boundary_tags(text: str) -> tuple[str, str, str]:
-    """Strip leading/trailing {…} tags (and trailing punctuation after them).
+    """Strip leading/trailing {…} tags, wrapping dashes, and trailing punctuation.
     Returns (prefix, core, suffix).
     """
     prefix = ""
@@ -191,6 +203,13 @@ def strip_boundary_tags(text: str) -> tuple[str, str, str]:
     if m:
         suffix = m.group(1) + m.group(2)   # tags + punct
         text = text[:m.start()]
+
+    # Handle wrapping dashes: -text-
+    if (len(text) > 2 and text[0] == '-' and text[-1] == '-'
+            and text[1] not in '- ' and text[-2] not in '- '):
+        prefix += '-'
+        suffix = '-' + suffix
+        text = text[1:-1]
 
     return prefix, text, suffix
 
@@ -252,6 +271,8 @@ def clean_translation(text: str) -> str:
     text = strip_outer_quotes(text)
     # LLM often adds line breaks; Ren'Py entries are single lines
     text = text.replace('\n', ' ').strip()
+    # Normalize full-width angle brackets that LLMs sometimes produce
+    text = text.replace('＜', '<').replace('＞', '>')
     return text
 
 
@@ -334,12 +355,14 @@ def call_ollama(prompt: str, model: str, system: str = SYSTEM_PROMPT,
 def translate_batch(entries: list[dict], model: str,
                     base_url: str = "http://localhost:11434",
                     context: list[tuple[str, str]] | None = None,
-                    num_ctx: int = 8192) -> list[str]:
+                    num_ctx: int = 8192) -> tuple[list[str], list[tuple[str, str]]]:
     """Translate a batch of entries using numbered format.
 
     Tags are masked before sending to the LLM and restored afterwards.
-    context: list of (original, translated) pairs from preceding dialogue for reference.
-    Returns a list of translated strings in the same order as entries.
+    context: list of (masked_input, cleaned_llm_output) pairs from preceding dialogue.
+    Returns (translations, ctx_pairs):
+      - translations: assembled translated strings in the same order as entries
+      - ctx_pairs: (masked_input, cleaned_llm_output) for each entry, for use as future context
     """
     # Strip boundary tags, then mask remaining inner tags
     masked_texts: list[str] = []
@@ -348,6 +371,7 @@ def translate_batch(entries: list[dict], model: str,
     ws_maps: list[tuple[str, str]] = []  # (leading_ws, trailing_ws)
     for entry in entries:
         prefix, core, suffix = strip_boundary_tags(entry["original"])
+        core = preprocess_for_translation(core)
         masked, tags = mask_tags(core)
         # Preserve leading/trailing whitespace from core
         lstripped = masked.lstrip()
@@ -371,10 +395,11 @@ def translate_batch(entries: list[dict], model: str,
         # Single entry: use simple prompt
         prompt = context_block + f"Translate to Traditional Chinese:\n{masked_texts[0]}"
         result = call_ollama(prompt, model, base_url=base_url, num_ctx=num_ctx)
+        cleaned = clean_translation(result)
         prefix, suffix = boundary_maps[0]
         leading_ws, trailing_ws = ws_maps[0]
-        translated = prefix + leading_ws + unmask_tags(clean_translation(result), tag_maps[0]) + trailing_ws + suffix
-        return [translated]
+        translated = prefix + leading_ws + unmask_tags(cleaned, tag_maps[0]) + trailing_ws + suffix
+        return [translated], [(masked_texts[0], cleaned)]
 
     # Build numbered prompt
     lines = []
@@ -399,19 +424,23 @@ def translate_batch(entries: list[dict], model: str,
 
     # Build result list, falling back to single translation if parsing fails
     results = []
+    ctx_pairs = []
     for i, entry in enumerate(entries, 1):
         prefix, suffix = boundary_maps[i - 1]
         leading_ws, trailing_ws = ws_maps[i - 1]
         if i in translations:
             translated = prefix + leading_ws + unmask_tags(translations[i], tag_maps[i - 1]) + trailing_ws + suffix
             results.append(translated)
+            ctx_pairs.append((masked_texts[i - 1], translations[i]))
         else:
             # Fallback: translate individually (masked)
             prompt = context_block + f"Translate to Traditional Chinese:\n{masked_texts[i - 1]}"
             text = call_ollama(prompt, model, base_url=base_url, num_ctx=num_ctx)
-            translated = prefix + leading_ws + unmask_tags(clean_translation(text), tag_maps[i - 1]) + trailing_ws + suffix
+            cleaned = clean_translation(text)
+            translated = prefix + leading_ws + unmask_tags(cleaned, tag_maps[i - 1]) + trailing_ws + suffix
             results.append(translated)
-    return results
+            ctx_pairs.append((masked_texts[i - 1], cleaned))
+    return results, ctx_pairs
 
 
 # ---------------------------------------------------------------------------
@@ -498,7 +527,7 @@ def process_file(
         date_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
         stem = filepath.stem  # e.g. "sleep"
         suffix = filepath.suffix  # e.g. ".rpy"
-        backup_path = backup_dir / f"{stem}_{date_tag}{suffix}"
+        backup_path = backup_dir / f"{stem}_{date_tag}{suffix}.bak"
         if not backup_path.exists():
             shutil.copy2(filepath, backup_path)
 
@@ -507,7 +536,7 @@ def process_file(
     if whitespace_replacements:
         print(f"  Copied {len(whitespace_replacements)} whitespace-only entries as-is")
 
-    recent_translations: list[tuple[str, str]] = []  # (original, translated) for context
+    recent_translations: list[tuple[str, str]] = []  # (masked_input, cleaned_llm_output) for context
     i = 0
     try:
         while i < total:
@@ -518,17 +547,19 @@ def process_file(
             start_time = time.time()
 
             ctx = recent_translations[-context_lines:] if context_lines > 0 else None
-            translations = translate_batch(batch, model, base_url=base_url, context=ctx, num_ctx=num_ctx)
+            translations, ctx_pairs = translate_batch(batch, model, base_url=base_url, context=ctx, num_ctx=num_ctx)
             elapsed = time.time() - start_time
 
             for j, (entry, translated) in enumerate(zip(batch, translations)):
                 idx = i + j + 1
                 original = entry["original"]
+                ctx_pair = ctx_pairs[j]
 
                 # Fallback to original on empty translation
                 if not translated.strip():
                     print(f"\n  WARNING [{idx}/{total}]: Empty translation, using original.")
                     translated = original
+                    ctx_pair = None
 
                 # Validate tags (safety net after unmask)
                 valid, msg = validate_tags(original, translated)
@@ -538,22 +569,27 @@ def process_file(
                     print(f"    Translated: {translated}")
                     # Retry once individually with masked text
                     prefix, core, suffix = strip_boundary_tags(original)
+                    core = preprocess_for_translation(core)
                     masked, tags = mask_tags(core)
                     core_leading = masked[:len(masked) - len(masked.lstrip())]
                     core_trailing = masked[len(masked.rstrip()):]
                     retry_prompt = f"Translate to Traditional Chinese:\n{masked.strip()}"
-                    translated = call_ollama(retry_prompt, model, base_url=base_url, num_ctx=num_ctx)
-                    translated = prefix + core_leading + unmask_tags(clean_translation(translated), tags) + core_trailing + suffix
+                    retry_raw = call_ollama(retry_prompt, model, base_url=base_url, num_ctx=num_ctx)
+                    retry_cleaned = clean_translation(retry_raw)
+                    translated = prefix + core_leading + unmask_tags(retry_cleaned, tags) + core_trailing + suffix
                     valid2, msg2 = validate_tags(original, translated)
                     if not valid2:
                         print(f"  RETRY FAILED: Still missing tags: {msg2}, using original.")
                         translated = original
+                        ctx_pair = None
                     else:
                         print(f"  RETRY OK: {translated}")
+                        ctx_pair = (masked.strip(), retry_cleaned)
 
                 replacements.append((entry, translated))
                 translated_count += 1
-                recent_translations.append((original, translated))
+                if ctx_pair is not None:
+                    recent_translations.append(ctx_pair)
 
                 if dry_run:
                     print(f"\n    [{idx}/{total}] {original}")
@@ -604,9 +640,10 @@ def main():
         description="Translate Ren'Py .rpy files from English to Traditional Chinese using Ollama."
     )
     parser.add_argument(
-        "path",
+        "paths",
         type=Path,
-        help="Path to a .rpy file or a directory containing .rpy files.",
+        nargs="+",
+        help="One or more paths to .rpy files or directories containing .rpy files.",
     )
     parser.add_argument(
         "--host",
@@ -636,24 +673,35 @@ def main():
         action="store_true",
         help="Re-translate entries that already have translations.",
     )
+    parser.add_argument(
+        "-r", "--recursive",
+        action="store_true",
+        help="Recursively search directories for .rpy files.",
+    )
     args = parser.parse_args()
 
     # Strip trailing slash from host URL
     base_url = args.host.rstrip("/")
 
-    path: Path = args.path
-    if path.is_file():
-        if path.suffix != ".rpy":
-            print(f"Error: {path} is not a .rpy file.", file=sys.stderr)
+    files: list[Path] = []
+    for path in args.paths:
+        if path.is_file():
+            if path.suffix != ".rpy":
+                print(f"Error: {path} is not a .rpy file.", file=sys.stderr)
+                sys.exit(1)
+            files.append(path)
+        elif path.is_dir():
+            glob_func = path.rglob if args.recursive else path.glob
+            found = sorted(glob_func("*.rpy"), key=lambda f: f.stat().st_size)
+            if not found:
+                print(f"Warning: No .rpy files found in {path}", file=sys.stderr)
+            files.extend(found)
+        else:
+            print(f"Error: {path} does not exist.", file=sys.stderr)
             sys.exit(1)
-        files = [path]
-    elif path.is_dir():
-        files = sorted(path.glob("*.rpy"), key=lambda f: f.stat().st_size)
-        if not files:
-            print(f"Error: No .rpy files found in {path}", file=sys.stderr)
-            sys.exit(1)
-    else:
-        print(f"Error: {path} does not exist.", file=sys.stderr)
+
+    if not files:
+        print("Error: No .rpy files to process.", file=sys.stderr)
         sys.exit(1)
 
     total_translated = 0
