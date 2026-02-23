@@ -393,7 +393,7 @@ def translate_batch(entries: list[dict], model: str,
 
     if len(entries) == 1:
         # Single entry: use simple prompt
-        prompt = context_block + f"Translate to Traditional Chinese:\n{masked_texts[0]}"
+        prompt = context_block + f"/no_think\nTranslate to Traditional Chinese:\n{masked_texts[0]}"
         result = call_ollama(prompt, model, base_url=base_url, num_ctx=num_ctx)
         cleaned = clean_translation(result)
         prefix, suffix = boundary_maps[0]
@@ -405,7 +405,7 @@ def translate_batch(entries: list[dict], model: str,
     lines = []
     for i, masked in enumerate(masked_texts, 1):
         lines.append(f"{i}|{masked}")
-    prompt = context_block + "Translate each line to Traditional Chinese:\n" + "\n".join(lines)
+    prompt = context_block + "/no_think\nTranslate each line to Traditional Chinese:\n" + "\n".join(lines)
 
     result = call_ollama(prompt, model, system=BATCH_SYSTEM_PROMPT, base_url=base_url, num_ctx=num_ctx)
 
